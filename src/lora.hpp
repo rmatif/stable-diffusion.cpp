@@ -18,11 +18,12 @@ struct LoraModel : public GGMLRunner {
     SDVersion sd_version = VERSION_COUNT;
     ModelLoader model_loader;
     bool load_failed         = false;
+    bool params_alloc_failed = false;
     bool applied             = false;
     bool tensor_preprocessed = false;
 
     typedef std::function<bool(const std::string&)> filter_t;
-    typedef std::function<void(const std::string&, ggml_tensor*)> tensor_backup_t;
+    typedef std::function<bool(const std::string&, ggml_tensor*)> tensor_backup_t;
 
     LoraModel(const std::string& lora_id,
               ggml_backend_t backend,
@@ -89,7 +90,10 @@ struct LoraModel : public GGMLRunner {
             lora_tensors[name] = real;
         }
 
-        alloc_params_buffer();
+        if (!alloc_params_buffer()) {
+            params_alloc_failed = true;
+            return false;
+        }
 
         dry_run = false;
         model_loader.load_tensors(on_new_tensor_cb, n_threads);
@@ -795,8 +799,8 @@ struct LoraModel : public GGMLRunner {
             }
 
             ggml_tensor* original_tensor = model_tensor;
-            if (backup_tensor_cb) {
-                backup_tensor_cb(model_tensor_name, original_tensor);
+            if (backup_tensor_cb && !backup_tensor_cb(model_tensor_name, original_tensor)) {
+                return nullptr;
             }
             if (!ggml_backend_is_cpu(runtime_backend) &&
                 original_tensor->buffer != nullptr &&
@@ -823,11 +827,15 @@ struct LoraModel : public GGMLRunner {
         return gf;
     }
 
-    void apply(std::map<std::string, ggml_tensor*> model_tensors, SDVersion version, int n_threads, tensor_backup_t backup_tensor_cb = nullptr) {
+    bool apply(std::map<std::string, ggml_tensor*> model_tensors, SDVersion version, int n_threads, tensor_backup_t backup_tensor_cb = nullptr) {
         auto get_graph = [&]() -> ggml_cgraph* {
             return build_lora_graph(model_tensors, version, backup_tensor_cb);
         };
-        GGMLRunner::compute(get_graph, n_threads, false);
+        if (!GGMLRunner::compute(get_graph, n_threads, false)) {
+            original_tensor_to_final_tensor.clear();
+            GGMLRunner::free_compute_buffer();
+            return false;
+        }
         stat();
         for (auto item : original_tensor_to_final_tensor) {
             ggml_tensor* original_tensor = item.first;
@@ -837,6 +845,7 @@ struct LoraModel : public GGMLRunner {
         }
         original_tensor_to_final_tensor.clear();
         GGMLRunner::free_compute_buffer();
+        return true;
     }
 
     void stat(bool at_runntime = false) {

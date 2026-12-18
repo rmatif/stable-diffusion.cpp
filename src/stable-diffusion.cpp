@@ -35,6 +35,8 @@
 #include <cstring>
 #include <functional>
 #include <list>
+#include <memory>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -586,15 +588,27 @@ public:
     std::unordered_map<std::string, float> curr_lora_state;
     struct ImmediateLoraTensorBackup {
         ggml_tensor* tensor = nullptr;
-        size_t offset       = 0;
+        uint8_t* data       = nullptr;
         size_t size         = 0;
+    };
+    struct ImmediateLoraBackupChunk {
+        struct Free {
+            void operator()(uint8_t* data) const { free(data); }
+        };
+        std::unique_ptr<uint8_t, Free> data;
+        size_t capacity = 0;
+        size_t used     = 0;
     };
     std::vector<ImmediateLoraTensorBackup> immediate_lora_tensor_backups;
     std::unordered_set<ggml_tensor*> immediate_lora_backed_up_tensors;
-    std::vector<uint8_t> immediate_lora_backup_data;
+    // Chunks never move: backups keep raw pointers into them.
+    std::vector<ImmediateLoraBackupChunk> immediate_lora_backup_chunks;
+    size_t immediate_lora_backup_bytes = 0;
+    bool lora_alloc_failed             = false;
 
     static constexpr size_t IMMEDIATE_LORA_MODEL_CACHE_MAX_COUNT = 64;
-    static constexpr size_t IMMEDIATE_LORA_MODEL_CACHE_MAX_BYTES = 8ull * 1024 * 1024 * 1024;
+    // Cached LoRAs are held in VRAM.
+    static constexpr size_t IMMEDIATE_LORA_MODEL_CACHE_MAX_BYTES = 1ull * 1024 * 1024 * 1024;
     struct ImmediateLoraModelCacheEntry {
         std::shared_ptr<LoraModel> model;
         size_t bytes = 0;
@@ -2040,6 +2054,7 @@ public:
 
         auto lora = std::make_shared<LoraModel>(lora_id, backend, file_path, is_high_noise ? "model.high_noise_" : "", version);
         if (!lora->load_from_file(n_threads, lora_tensor_filter)) {
+            lora_alloc_failed = lora_alloc_failed || lora->params_alloc_failed;
             LOG_WARN("load lora tensors from %s failed", file_path.c_str());
             return nullptr;
         }
@@ -2092,21 +2107,63 @@ public:
         }
     }
 
-    void backup_immediate_lora_tensor(ggml_tensor* tensor) {
-        if (tensor == nullptr || !immediate_lora_backed_up_tensors.insert(tensor).second) {
-            return;
+    // First-touch page faults are the slow part of a backup, so every thread takes a share before the copy.
+    void prefault_immediate_lora_backup(uint8_t* data, size_t size) {
+        static constexpr size_t PAGE_BYTES = 4096;
+        const size_t slice                 = (size / std::max(n_threads, 1) / PAGE_BYTES + 1) * PAGE_BYTES;
+        std::vector<std::thread> workers;
+        for (size_t begin = 0; begin < size; begin += slice) {
+            workers.emplace_back([=] {
+                for (size_t i = begin; i < std::min(size, begin + slice); i += PAGE_BYTES) {
+                    data[i] = 0;
+                }
+            });
+        }
+        for (std::thread& worker : workers) {
+            worker.join();
+        }
+    }
+
+    uint8_t* alloc_immediate_lora_backup(size_t size) {
+        static constexpr size_t CHUNK_BYTES = 256ull * 1024 * 1024;
+        if (immediate_lora_backup_chunks.empty() ||
+            immediate_lora_backup_chunks.back().capacity - immediate_lora_backup_chunks.back().used < size) {
+            ImmediateLoraBackupChunk chunk;
+            chunk.capacity = std::max(size, CHUNK_BYTES);
+            chunk.data.reset(static_cast<uint8_t*>(malloc(chunk.capacity)));
+            if (chunk.data == nullptr) {
+                return nullptr;
+            }
+            prefault_immediate_lora_backup(chunk.data.get(), chunk.capacity);
+            immediate_lora_backup_chunks.push_back(std::move(chunk));
+        }
+        ImmediateLoraBackupChunk& chunk = immediate_lora_backup_chunks.back();
+        uint8_t* data                   = chunk.data.get() + chunk.used;
+        chunk.used += size;
+        return data;
+    }
+
+    bool backup_immediate_lora_tensor(ggml_tensor* tensor) {
+        if (tensor == nullptr || immediate_lora_backed_up_tensors.count(tensor) > 0) {
+            return true;
         }
 
         const size_t tensor_bytes = ggml_nbytes(tensor);
-        const size_t offset       = immediate_lora_backup_data.size();
-        immediate_lora_backup_data.resize(offset + tensor_bytes);
-        ggml_backend_tensor_get(tensor, immediate_lora_backup_data.data() + offset, 0, tensor_bytes);
+        uint8_t* data             = alloc_immediate_lora_backup(tensor_bytes);
+        if (data == nullptr) {
+            LOG_ERROR("failed to allocate %.2fMB to back up a tensor before applying LoRA", tensor_bytes / 1024.0 / 1024.0);
+            return false;
+        }
+        ggml_backend_tensor_get(tensor, data, 0, tensor_bytes);
 
         ImmediateLoraTensorBackup backup;
         backup.tensor = tensor;
-        backup.offset = offset;
+        backup.data   = data;
         backup.size   = tensor_bytes;
         immediate_lora_tensor_backups.push_back(backup);
+        immediate_lora_backed_up_tensors.insert(tensor);
+        immediate_lora_backup_bytes += tensor_bytes;
+        return true;
     }
 
     void restore_immediate_lora_base() {
@@ -2118,17 +2175,18 @@ public:
             if (backup.tensor == nullptr || backup.size == 0) {
                 continue;
             }
-            ggml_backend_tensor_set(backup.tensor, immediate_lora_backup_data.data() + backup.offset, 0, backup.size);
+            ggml_backend_tensor_set(backup.tensor, backup.data, 0, backup.size);
         }
         LOG_INFO("restored %zu tensors touched by immediate LoRA (%.2fMB)",
                  immediate_lora_tensor_backups.size(),
-                 immediate_lora_backup_data.size() / 1024.0 / 1024.0);
+                 immediate_lora_backup_bytes / 1024.0 / 1024.0);
     }
 
     void clear_immediate_lora_backups() {
         immediate_lora_tensor_backups.clear();
         immediate_lora_backed_up_tensors.clear();
-        std::vector<uint8_t>().swap(immediate_lora_backup_data);
+        immediate_lora_backup_chunks.clear();
+        immediate_lora_backup_bytes = 0;
     }
 
     void clear_immediate_lora_model_cache(const char* reason) {
@@ -2155,9 +2213,9 @@ public:
         clear_immediate_lora_model_cache(reason);
     }
 
-    void apply_loras_immediately(const std::unordered_map<std::string, float>& lora_state) {
+    bool apply_loras_immediately(const std::unordered_map<std::string, float>& lora_state) {
         if (lora_state == curr_lora_state) {
-            return;
+            return true;
         }
 
         LOG_INFO("apply lora immediately");
@@ -2170,12 +2228,12 @@ public:
         } else if (lora_state.empty()) {
             restore_immediate_lora_base();
             clear_immediate_lora_backups();
-            return;
+            return true;
         }
 
         if (lora_state.empty()) {
             clear_immediate_lora_backups();
-            return;
+            return true;
         }
 
         if (!replacing_loras) {
@@ -2183,17 +2241,26 @@ public:
         }
 
         auto backup_tensor_cb = [&](const std::string&, ggml_tensor* tensor) {
-            backup_immediate_lora_tensor(tensor);
+            return backup_immediate_lora_tensor(tensor);
         };
 
         for (auto& kv : lora_state) {
             int64_t t0 = ggml_time_ms();
 
-            auto lora = load_lora_model_from_file(kv.first, kv.second, backend, nullptr, true);
+            auto lora    = load_lora_model_from_file(kv.first, kv.second, backend, nullptr, true);
+            bool applied = !lora_alloc_failed;
+            if (lora && !lora->lora_tensors.empty()) {
+                applied = lora->apply(tensors, version, n_threads, backup_tensor_cb);
+            }
+            if (!applied) {
+                // Earlier LoRAs of this request are already merged; the next request must start from base weights.
+                LOG_ERROR("failed to apply lora '%s', restoring base weights", kv.first.c_str());
+                restore_immediate_lora_base();
+                return false;
+            }
             if (!lora || lora->lora_tensors.empty()) {
                 continue;
             }
-            lora->apply(tensors, version, n_threads, backup_tensor_cb);
 
             int64_t t1 = ggml_time_ms();
 
@@ -2201,6 +2268,7 @@ public:
         }
 
         curr_lora_state = lora_state;
+        return true;
     }
 
     void apply_loras_at_runtime(const std::unordered_map<std::string, float>& lora_state) {
@@ -2360,7 +2428,7 @@ public:
         }
     }
 
-    void apply_loras(const sd_lora_t* loras, uint32_t lora_count) {
+    bool apply_loras(const sd_lora_t* loras, uint32_t lora_count) {
         std::unordered_map<std::string, float> lora_f2m;
         for (uint32_t i = 0; i < lora_count; i++) {
             std::string lora_id = SAFE_STR(loras[i].path);
@@ -2370,16 +2438,23 @@ public:
             lora_f2m[lora_id] = loras[i].multiplier;
             LOG_DEBUG("lora %s:%.2f", lora_id.c_str(), loras[i].multiplier);
         }
-        int64_t t0 = ggml_time_ms();
+        int64_t t0        = ggml_time_ms();
+        lora_alloc_failed = false;
+        bool applied      = true;
         if (apply_lora_immediately) {
-            apply_loras_immediately(lora_f2m);
+            applied = apply_loras_immediately(lora_f2m);
         } else {
             apply_loras_at_runtime(lora_f2m);
+            if (lora_alloc_failed) {
+                apply_loras_at_runtime({});
+                applied = false;
+            }
         }
         int64_t t1 = ggml_time_ms();
         if (!lora_f2m.empty()) {
-            LOG_INFO("apply_loras completed, taking %.2fs", (t1 - t0) * 1.0f / 1000);
+            LOG_INFO("apply_loras %s, taking %.2fs", applied ? "completed" : "failed", (t1 - t0) * 1.0f / 1000);
         }
+        return applied;
     }
 
     SDCondition get_pmid_conditon(ggml_context* work_ctx,
@@ -4337,7 +4412,12 @@ sd_image_t* generate_image(sd_ctx_t* sd_ctx, const sd_img_gen_params_t* sd_img_g
     sd_ctx->sd->set_flow_shift(sd_img_gen_params->sample_params.flow_shift);
 
     // Apply lora
-    sd_ctx->sd->apply_loras(sd_img_gen_params->loras, sd_img_gen_params->lora_count);
+    if (!sd_ctx->sd->apply_loras(sd_img_gen_params->loras, sd_img_gen_params->lora_count)) {
+        sd_ctx->sd->circular_x = circular_x;
+        sd_ctx->sd->circular_y = circular_y;
+        ggml_free(work_ctx);
+        return nullptr;
+    }
 
     enum sample_method_t sample_method = sd_img_gen_params->sample_params.sample_method;
     if (sample_method == SAMPLE_METHOD_COUNT) {
@@ -4703,7 +4783,10 @@ SD_API sd_image_t* generate_video(sd_ctx_t* sd_ctx, const sd_vid_gen_params_t* s
     int64_t t0 = ggml_time_ms();
 
     // Apply lora
-    sd_ctx->sd->apply_loras(sd_vid_gen_params->loras, sd_vid_gen_params->lora_count);
+    if (!sd_ctx->sd->apply_loras(sd_vid_gen_params->loras, sd_vid_gen_params->lora_count)) {
+        ggml_free(work_ctx);
+        return nullptr;
+    }
 
     ggml_tensor* init_latent        = nullptr;
     ggml_tensor* clip_vision_output = nullptr;

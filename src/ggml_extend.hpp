@@ -1912,6 +1912,9 @@ protected:
     ggml_cgraph* get_compute_graph(get_graph_cb_t get_graph) {
         prepare_build_in_tensor_before();
         ggml_cgraph* gf = get_graph();
+        if (gf == nullptr) {
+            return nullptr;
+        }
         if (ggml_graph_n_nodes(gf) > 0) {
             auto result = ggml_graph_node(gf, -1);
             ggml_set_name(result, final_result_name.c_str());
