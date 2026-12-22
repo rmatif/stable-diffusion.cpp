@@ -652,6 +652,13 @@ struct UNetModelRunner : public GGMLRunner {
     UnetModelBlock unet;
     bool preprocessed_weight = false;
 
+    struct NhwcCopy {
+        ggml_tensor* permuted = nullptr;
+        ggml_tensor* nhwc     = nullptr;
+        bool stale            = true;
+    };
+    std::unordered_map<ggml_tensor*, NhwcCopy> nhwc_copies;  // keyed by the conv weight
+
     UNetModelRunner(ggml_backend_t backend,
                     bool offload_params_to_cpu,
                     const String2TensorStorage& tensor_storage_map,
@@ -741,49 +748,67 @@ struct UNetModelRunner : public GGMLRunner {
         return GGMLRunner::compute(get_graph, n_threads, false, output, output_ctx, freeze_graph);
     }
 
-    ggml_cgraph* build_preprocess_graph() {
-#ifdef SD_USE_CUDA
-        ggml_cgraph* gf = ggml_new_graph_custom(params_ctx, UNET_GRAPH_SIZE, false);
-
-        for (ggml_tensor* t = ggml_get_first_tensor(params_ctx); t != nullptr; t = ggml_get_next_tensor(params_ctx, t)) {
-            if (strcmp(t->name, "conv2d_weight_nhwc") == 0) {
-                ggml_build_forward_expand(gf, t);
-            }
+    void weight_changed(ggml_tensor* weight) {
+        auto it = nhwc_copies.find(weight);
+        if (it != nhwc_copies.end()) {
+            it->second.stale = true;
         }
-
-        return gf;
-#else
-        return nullptr;
-#endif
     }
 
     void preprocess(int n_threads) {
 #ifdef SD_USE_CUDA
-        if (preprocessed_weight) {
+        if (!preprocessed_weight) {
+            for (ggml_tensor* t = ggml_get_first_tensor(params_ctx); t != nullptr; t = ggml_get_next_tensor(params_ctx, t)) {
+                if (strcmp(t->name, "conv2d_weight_nhwc") == 0) {
+                    NhwcCopy copy;
+                    copy.permuted = t->src[0];
+                    copy.nhwc     = t;
+                    t->op         = GGML_OP_NONE;
+                    t->src[0]     = nullptr;
+                    nhwc_copies.emplace(copy.permuted->src[0], copy);
+                }
+            }
+            preprocessed_weight = true;
+        }
+
+        std::vector<ggml_tensor*> refreshed;
+        for (auto& kv : nhwc_copies) {
+            NhwcCopy& copy = kv.second;
+            if (copy.stale) {
+                copy.nhwc->op     = GGML_OP_CONT;
+                copy.nhwc->src[0] = copy.permuted;
+                copy.stale        = false;
+                refreshed.push_back(copy.nhwc);
+            }
+        }
+        if (refreshed.empty()) {
             return;
         }
 
-        ggml_cgraph* gf = build_preprocess_graph();
-        if (gf == nullptr) {
-            return;
+        const size_t graph_size = refreshed.size() * 4;
+        ggml_init_params params;
+        params.mem_size   = ggml_graph_overhead_custom(graph_size, false);
+        params.mem_buffer = nullptr;
+        params.no_alloc   = true;
+        ggml_context* gf_ctx = ggml_init(params);
+        GGML_ASSERT(gf_ctx != nullptr);
+        ggml_cgraph* gf = ggml_new_graph_custom(gf_ctx, graph_size, false);
+        for (ggml_tensor* t : refreshed) {
+            ggml_build_forward_expand(gf, t);
         }
 
         if (ggml_backend_is_cpu(params_backend)) {
             ggml_backend_cpu_set_n_threads(params_backend, n_threads);
         }
-
         ggml_backend_graph_compute(params_backend, gf);
+        ggml_free(gf_ctx);
 
-        for (ggml_tensor* t = ggml_get_first_tensor(params_ctx); t != nullptr; t = ggml_get_next_tensor(params_ctx, t)) {
-            if (strcmp(t->name, "conv2d_weight_nhwc") == 0) {
-                for (int i = 0; i < GGML_MAX_SRC; ++i) {
-                    t->src[i] = nullptr;
-                }
-                t->op = GGML_OP_NONE;
-            }
+        // Sampling graphs must see the copies as plain weights.
+        for (ggml_tensor* t : refreshed) {
+            t->op     = GGML_OP_NONE;
+            t->src[0] = nullptr;
         }
-
-        preprocessed_weight = true;
+        LOG_DEBUG("refreshed %zu NHWC conv weights", refreshed.size());
 #else
         SD_UNUSED(n_threads);
 #endif

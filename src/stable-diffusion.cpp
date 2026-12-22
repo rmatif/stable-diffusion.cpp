@@ -2176,6 +2176,7 @@ public:
                 continue;
             }
             ggml_backend_tensor_set(backup.tensor, backup.data, 0, backup.size);
+            diffusion_model->weight_changed(backup.tensor);
         }
         LOG_INFO("restored %zu tensors touched by immediate LoRA (%.2fMB)",
                  immediate_lora_tensor_backups.size(),
@@ -2241,6 +2242,7 @@ public:
         }
 
         auto backup_tensor_cb = [&](const std::string&, ggml_tensor* tensor) {
+            diffusion_model->weight_changed(tensor);
             return backup_immediate_lora_tensor(tensor);
         };
 

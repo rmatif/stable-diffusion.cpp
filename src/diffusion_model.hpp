@@ -39,6 +39,8 @@ struct DiffusionModel {
     virtual void get_param_tensors(std::map<std::string, ggml_tensor*>& tensors) = 0;
     virtual size_t get_params_buffer_size()                                      = 0;
     virtual void preprocess(int nthreads) {}
+    // Call after modifying a weight in place, so copies made by preprocess() are refreshed.
+    virtual void weight_changed(ggml_tensor* weight) {}
     virtual void set_weight_adapter(const std::shared_ptr<WeightAdapter>& adapter){};
     virtual int64_t get_adm_in_channels()                            = 0;
     virtual void set_flash_attention_enabled(bool enabled)           = 0;
@@ -97,6 +99,10 @@ struct UNetModel : public DiffusionModel {
 
     void preprocess(int nthreads) override {
         unet.preprocess(nthreads);
+    }
+
+    void weight_changed(ggml_tensor* weight) override {
+        unet.weight_changed(weight);
     }
 
     void set_circular_axes(bool circular_x, bool circular_y) override {
